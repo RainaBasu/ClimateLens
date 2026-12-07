@@ -1,0 +1,11 @@
+Scripts:
+pandas
+nltk
+argparse
+opensearch-py
+
+Web:
+streamlit
+
+LLM:
+ollama
