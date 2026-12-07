@@ -1,5 +1,6 @@
 """
-Main entry point and page router for the ClimateAction search engine.
+Main entry point and page router for the ClimateAction search engine
+with the Modified RM3 Relevance Feedback Model.
 
 Registers the landing page, query results page, textual analysis page,
 and searching history page via st.navigation() while keeping Streamlit's
@@ -12,15 +13,27 @@ import streamlit as st
 
 PAGE_TITLE = "ClimateAction"
 
+DEFAULT_RM3_WEIGHTS = {
+    "w_query": 0.45,
+    "w_prf": 0.15,
+    "w_click": 0.25,
+    "w_exp": 0.15,
+    "w_llm": 0.15,
+}
+
 
 def init_shared_state():
-    """Initialize session state keys shared across pages."""
+    """Initialize session state keys shared across all ClimateAction pages."""
     defaults = {
         "base_query": "",
         "search_query": "",
+        "query_words_only": "",
+        "applied_suggested_words": [],
         "extra_words": [],
         "search_results": [],
+        "stage1_results": [],
         "top_words": [],
+        "pinned_filter_words": [],
         "applied_filter_words": [],
         "applied_date_from": None,
         "applied_date_to": None,
@@ -31,7 +44,22 @@ def init_shared_state():
         "filter_minimized": False,
         "date_error": "",
         "search_error": "",
-        # Textual Analysis / Voyant Cirrus state
+        # Modified RM3 Relevance Feedback state
+        "retrieval_model": "Modified RM3",      # "Modified RM3" or "Baseline BM25"
+        "auto_prf_initial": False,              # Round 0 runs pure BM25 unless enabled
+        "filter_word_mode": "RM3 Soft Boost",   # "RM3 Soft Boost" or "Hard AND Filter"
+        "rm3_round": 0,
+        "rm3_info": None,
+        "rm3_weights": dict(DEFAULT_RM3_WEIGHTS),
+        "rm3_prf_docs": 15,
+        "rm3_expansion_terms": 20,
+        "rm3_excluded_stems": [],
+        "marked_relevant_docs": {},
+        "session_history_ids_for_query": [],
+        # Suggested Words Bar state
+        "suggested_query_words": [],
+        "suggested_bar_notice": "",
+        # Textual Analysis / Voyant Cirrus & LLM state
         "analysis_triggered": False,
         "voyant_corpus_id": "",
         "voyant_input_url": "",
@@ -40,6 +68,16 @@ def init_shared_state():
         "analyzed_doc_count": 0,
         "analyzed_desc_count": 0,
         "analyzed_corpus_text": "",
+        "llm_triggered": False,
+        "llm_summary": "",
+        "llm_suggested_words": [],
+        "llm_selected_words": [],
+        "llm_error": "",
+        "llm_submit_warning": "",
+        "llm_analyzed_doc_count": 0,
+        "llm_analyzed_desc_count": 0,
+        "llm_clicked_used": 0,
+        "llm_prf_used": 0,
         # Searching History state
         "search_history": [],
         "active_history_id": None,

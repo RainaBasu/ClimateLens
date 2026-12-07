@@ -1,18 +1,17 @@
 """
 Searching History page for the ClimateAction search engine.
 
-Layout:
-- Top Navbar: Back | Query Results | Textual Analysis | Searching History
-- Search Banner: ClimateAction title + Search Box over tree_background.jpg
-- Two-column workspace:
-    * Left Panel: CLEAR button, search summary, and Download (.txt) button
-    * Main Area: Scrollable list displaying all recorded searches in chronological
-      order (Search #1, Search #2, Search #3, ...) with each search's clicked
-      website numbers ([1.] [3.] [6.] ...) until CLEAR is clicked
+Displays all recorded searches chronologically (Search #1, Search #2, ...)
+including retrieval model (Baseline BM25 vs Modified RM3), RM3 round, active
+channel weights, top RM3 expansion terms, query words, LLM suggested words,
+filter words (and mode), date range, and clicked website numbers ([1.] [3.] ...),
+with plain-text (.txt) export.
 
 Run via the main router:
     streamlit run web/app.py
 """
+from __future__ import annotations
+
 import base64
 import html
 from pathlib import Path
@@ -28,7 +27,6 @@ from history_tracker import (
 WEB_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = WEB_DIR.parent
 
-TOP_WORDS_COUNT = 10
 DATE_INPUT_KEYS = [
     "date_from_year",
     "date_from_month",
@@ -54,7 +52,7 @@ def get_image_base64(filepath: Path) -> str:
 
 
 def reset_analysis_state():
-    """Clear cached Voyant analysis output."""
+    """Clear cached Voyant and LLM analysis outputs."""
     st.session_state["analysis_triggered"] = False
     st.session_state["voyant_corpus_id"] = ""
     st.session_state["voyant_input_url"] = ""
@@ -64,15 +62,31 @@ def reset_analysis_state():
     st.session_state["analyzed_desc_count"] = 0
     st.session_state["analyzed_corpus_text"] = ""
 
+    st.session_state["llm_triggered"] = False
+    st.session_state["llm_summary"] = ""
+    st.session_state["llm_suggested_words"] = []
+    st.session_state["llm_selected_words"] = []
+    st.session_state["llm_error"] = ""
+    st.session_state["llm_submit_warning"] = ""
+    st.session_state["llm_analyzed_doc_count"] = 0
+    st.session_state["llm_analyzed_desc_count"] = 0
+    st.session_state["llm_clicked_used"] = 0
+    st.session_state["llm_prf_used"] = 0
+    st.session_state.pop("llm_suggested_pills", None)
+
 
 def init_page_state():
     """Ensure shared session state keys exist."""
     defaults = {
         "base_query": "",
         "search_query": "",
+        "query_words_only": "",
+        "applied_suggested_words": [],
         "extra_words": [],
         "search_results": [],
+        "stage1_results": [],
         "top_words": [],
+        "pinned_filter_words": [],
         "applied_filter_words": [],
         "applied_date_from": None,
         "applied_date_to": None,
@@ -82,6 +96,13 @@ def init_page_state():
         "current_page": 1,
         "date_error": "",
         "search_error": "",
+        "rm3_round": 0,
+        "rm3_info": None,
+        "rm3_excluded_stems": [],
+        "marked_relevant_docs": {},
+        "session_history_ids_for_query": [],
+        "suggested_query_words": [],
+        "suggested_bar_notice": "",
         "search_history": [],
         "active_history_id": None,
     }
@@ -90,16 +111,20 @@ def init_page_state():
             st.session_state[key] = value
 
     if "history_search_input" not in st.session_state:
-        st.session_state["history_search_input"] = st.session_state["search_query"]
+        st.session_state["history_search_input"] = st.session_state["base_query"]
 
 
 def clear_all_search_state():
     """Clear active query/results before returning to landing (preserves search_history)."""
     st.session_state["base_query"] = ""
     st.session_state["search_query"] = ""
+    st.session_state["query_words_only"] = ""
+    st.session_state["applied_suggested_words"] = []
     st.session_state["extra_words"] = []
     st.session_state["search_results"] = []
+    st.session_state["stage1_results"] = []
     st.session_state["top_words"] = []
+    st.session_state["pinned_filter_words"] = []
     st.session_state["applied_filter_words"] = []
     st.session_state["applied_date_from"] = None
     st.session_state["applied_date_to"] = None
@@ -110,31 +135,47 @@ def clear_all_search_state():
     st.session_state["date_error"] = ""
     st.session_state["search_error"] = ""
     st.session_state["active_history_id"] = None
+    st.session_state["rm3_round"] = 0
+    st.session_state["rm3_info"] = None
+    st.session_state["rm3_excluded_stems"] = []
+    st.session_state["marked_relevant_docs"] = {}
+    st.session_state["session_history_ids_for_query"] = []
+    st.session_state["suggested_query_words"] = []
+    st.session_state["suggested_bar_notice"] = ""
+    st.session_state.pop("suggested_bar_pills", None)
     reset_analysis_state()
 
-    st.session_state.pop("landing_search_input", None)
-    st.session_state.pop("results_search_input", None)
-    st.session_state.pop("analysis_search_input", None)
-    st.session_state.pop("history_search_input", None)
+    for wkey in (
+        "landing_search_input",
+        "results_search_input",
+        "analysis_search_input",
+        "history_search_input",
+    ):
+        st.session_state.pop(wkey, None)
     for key in DATE_INPUT_KEYS:
         st.session_state.pop(key, None)
-    for idx in range(TOP_WORDS_COUNT):
-        st.session_state.pop(f"filter_word_cb_{idx}", None)
+    for key in list(st.session_state.keys()):
+        if key.startswith("filter_word_cb_") or key.startswith("rel_doc_cb_"):
+            st.session_state.pop(key, None)
 
 
 def handle_search_input(current_input: str):
     """If the user submits a new query from this page's search bar, run it on Query Results."""
     cleaned = " ".join(current_input.strip().split())
-    previous = " ".join(st.session_state.get("search_query", "").strip().split())
+    previous = " ".join(st.session_state.get("base_query", "").strip().split())
 
     if cleaned == previous:
         return
 
     st.session_state["search_query"] = cleaned
     st.session_state["base_query"] = cleaned
+    st.session_state["query_words_only"] = cleaned
+    st.session_state["applied_suggested_words"] = []
     st.session_state["extra_words"] = []
     st.session_state["search_results"] = []
+    st.session_state["stage1_results"] = []
     st.session_state["top_words"] = []
+    st.session_state["pinned_filter_words"] = []
     st.session_state["applied_filter_words"] = []
     st.session_state["applied_date_from"] = None
     st.session_state["applied_date_to"] = None
@@ -144,42 +185,42 @@ def handle_search_input(current_input: str):
     st.session_state["current_page"] = 1
     st.session_state["date_error"] = ""
     st.session_state["search_error"] = ""
+    st.session_state["rm3_round"] = 0
+    st.session_state["rm3_info"] = None
+    st.session_state["rm3_excluded_stems"] = []
+    st.session_state["marked_relevant_docs"] = {}
+    st.session_state["session_history_ids_for_query"] = []
+    st.session_state["suggested_query_words"] = []
+    st.session_state.pop("suggested_bar_pills", None)
     reset_analysis_state()
 
     st.session_state.pop("results_search_input", None)
     st.session_state.pop("analysis_search_input", None)
     for key in DATE_INPUT_KEYS:
         st.session_state.pop(key, None)
-    for idx in range(TOP_WORDS_COUNT):
-        st.session_state.pop(f"filter_word_cb_{idx}", None)
+    for key in list(st.session_state.keys()):
+        if key.startswith("filter_word_cb_") or key.startswith("rel_doc_cb_"):
+            st.session_state.pop(key, None)
 
     if cleaned:
         st.switch_page("query_results.py")
 
 
 def apply_custom_styles():
-    """Inject CSS matching textual_analysis.py for navbar, banner, left buttons, and history area."""
+    """Inject CSS matching ClimateAction pages for navbar, banner, left buttons, and history cards."""
     bg_base64 = get_image_base64(resolve_asset("tree_background.jpg"))
     arrow_base64 = get_image_base64(resolve_asset("arrow.png"))
 
     custom_css = f"""
     <style>
-        /* Page background & container spacing */
-        [data-testid="stAppViewContainer"] {{
-            background-color: #ffffff;
-        }}
-
-        [data-testid="stHeader"] {{
-            background: transparent;
-        }}
-
+        [data-testid="stAppViewContainer"] {{ background-color: #ffffff; }}
+        [data-testid="stHeader"] {{ background: transparent; }}
         .block-container {{
             padding-top: 1rem;
             padding-bottom: 2rem;
             max-width: 1200px;
         }}
 
-        /* Top navigation bar */
         .nav-divider {{
             text-align: center;
             font-size: 1.75rem;
@@ -200,11 +241,7 @@ def apply_custom_styles():
             transition: transform 0.12s ease;
         }}
 
-        .st-key-nav_back button:hover {{
-            transform: scale(1.06);
-            background-color: transparent !important;
-            border: none !important;
-        }}
+        .st-key-nav_back button:hover {{ transform: scale(1.06); }}
 
         .st-key-nav_results button,
         .st-key-nav_analysis button,
@@ -230,7 +267,6 @@ def apply_custom_styles():
             background-color: #f3f4f6 !important;
         }}
 
-        /* Tree-background search banner */
         div[data-testid="stVerticalBlock"]:has(#search-banner-anchor):not(:has(#nav-bar-anchor)) {{
             background: linear-gradient(rgba(0, 0, 0, 0.25), rgba(0, 0, 0, 0.25)),
                         url("data:image/jpeg;base64,{bg_base64}") no-repeat center center;
@@ -270,7 +306,6 @@ def apply_custom_styles():
             font-size: 1rem;
         }}
 
-        /* Left panel: CLEAR button styled like ANALYZE in Textual Analysis */
         .st-key-btn_clear_history button {{
             background-color: #1b6e28 !important;
             color: #ffffff !important;
@@ -281,13 +316,9 @@ def apply_custom_styles():
             letter-spacing: 0.8px;
             height: 50px;
             box-shadow: 0 3px 8px rgba(0, 0, 0, 0.18);
-            transition: background-color 0.15s ease, transform 0.12s ease;
         }}
 
-        .st-key-btn_clear_history button:hover {{
-            background-color: #155820 !important;
-            transform: translateY(-1px);
-        }}
+        .st-key-btn_clear_history button:hover {{ background-color: #155820 !important; }}
 
         .history-meta-box {{
             margin-top: 0.85rem;
@@ -301,12 +332,8 @@ def apply_custom_styles():
             line-height: 1.6;
         }}
 
-        .history-meta-label {{
-            font-weight: 700;
-            color: #111827;
-        }}
+        .history-meta-label {{ font-weight: 700; color: #111827; }}
 
-        /* Main Area: Header + Scrollable Searching History list */
         .history-header-bar {{
             display: flex;
             justify-content: space-between;
@@ -318,11 +345,7 @@ def apply_custom_styles():
             gap: 0.5rem;
         }}
 
-        .history-title {{
-            font-size: 1.15rem;
-            font-weight: 700;
-            color: #1f2937;
-        }}
+        .history-title {{ font-size: 1.15rem; font-weight: 700; color: #1f2937; }}
 
         .history-count-badge {{
             font-size: 0.86rem;
@@ -337,24 +360,6 @@ def apply_custom_styles():
             height: 540px;
             overflow-y: auto;
             padding-right: 0.6rem;
-        }}
-
-        .history-scroll-container::-webkit-scrollbar {{
-            width: 8px;
-        }}
-
-        .history-scroll-container::-webkit-scrollbar-track {{
-            background: #f3f4f6;
-            border-radius: 6px;
-        }}
-
-        .history-scroll-container::-webkit-scrollbar-thumb {{
-            background: #9ca3af;
-            border-radius: 6px;
-        }}
-
-        .history-scroll-container::-webkit-scrollbar-thumb:hover {{
-            background: #6b7280;
         }}
 
         .history-card {{
@@ -376,10 +381,30 @@ def apply_custom_styles():
             flex-wrap: wrap;
         }}
 
-        .history-card-index {{
-            font-size: 0.94rem;
+        .history-card-index {{ font-size: 0.94rem; font-weight: 700; color: #111827; }}
+
+        .history-model-rm3 {{
+            display: inline-block;
+            background-color: #dcfce7;
+            color: #15803d;
+            border: 1px solid #86efac;
+            font-size: 0.76rem;
             font-weight: 700;
-            color: #111827;
+            padding: 0.08rem 0.5rem;
+            border-radius: 999px;
+            margin-left: 0.45rem;
+        }}
+
+        .history-model-bm25 {{
+            display: inline-block;
+            background-color: #f3f4f6;
+            color: #374151;
+            border: 1px solid #d1d5db;
+            font-size: 0.76rem;
+            font-weight: 700;
+            padding: 0.08rem 0.5rem;
+            border-radius: 999px;
+            margin-left: 0.45rem;
         }}
 
         .history-card-time {{
@@ -392,23 +417,44 @@ def apply_custom_styles():
             display: grid;
             grid-template-columns: repeat(2, minmax(0, 1fr));
             gap: 0.35rem 1rem;
-            font-size: 0.9rem;
+            font-size: 0.89rem;
             color: #374151;
         }}
 
-        .history-clicks-row {{
-            grid-column: 1 / -1;
+        .history-full-row {{ grid-column: 1 / -1; }}
+
+        .history-suggested-row,
+        .history-clicks-row,
+        .history-rm3-row {{
             display: flex;
             align-items: center;
             flex-wrap: wrap;
-            gap: 0.35rem;
-            margin-top: 0.15rem;
+            gap: 0.3rem;
         }}
 
-        .history-field-label {{
-            font-weight: 700;
-            color: #111827;
+        .history-suggested-pill {{
+            display: inline-block;
+            background-color: #dcfce7;
+            color: #15803d;
+            border: 1px solid #86efac;
+            font-weight: 600;
+            padding: 0.04rem 0.48rem;
+            border-radius: 999px;
+            font-size: 0.8rem;
         }}
+
+        .history-rm3-pill {{
+            display: inline-block;
+            background-color: #f3f4f6;
+            color: #1f2937;
+            border: 1px solid #d1d5db;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.78rem;
+            padding: 0.04rem 0.42rem;
+            border-radius: 6px;
+        }}
+
+        .history-field-label {{ font-weight: 700; color: #111827; }}
 
         .history-clicks-pill {{
             display: inline-block;
@@ -416,15 +462,12 @@ def apply_custom_styles():
             color: #1d4ed8;
             font-weight: 700;
             font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-            padding: 0.08rem 0.45rem;
+            padding: 0.06rem 0.45rem;
             border-radius: 6px;
-            font-size: 0.84rem;
+            font-size: 0.82rem;
         }}
 
-        .history-no-clicks {{
-            color: #6b7280;
-            font-style: italic;
-        }}
+        .history-no-clicks {{ color: #6b7280; font-style: italic; }}
 
         .history-placeholder {{
             height: 480px;
@@ -438,19 +481,6 @@ def apply_custom_styles():
             border-radius: 10px;
             padding: 2rem;
             color: #4b5563;
-        }}
-
-        .history-placeholder h3 {{
-            color: #111827;
-            margin-bottom: 0.5rem;
-            font-size: 1.35rem;
-        }}
-
-        .history-placeholder p {{
-            max-width: 520px;
-            margin: 0.35rem 0;
-            font-size: 0.96rem;
-            line-height: 1.5;
         }}
     </style>
     """
@@ -475,7 +505,7 @@ def render_top_navbar():
 
     with col_res:
         if st.button("Query Results", key="nav_results", use_container_width=True):
-            st.session_state["results_search_input"] = st.session_state.get("search_query", "")
+            st.session_state["results_search_input"] = st.session_state.get("base_query", "")
             st.switch_page("query_results.py")
 
     with div2:
@@ -512,8 +542,9 @@ def render_search_banner() -> str:
 
 
 def render_left_panel(history_entries: list[dict]):
-    """Render the left control panel containing the CLEAR and Download buttons."""
+    """Render the left control panel containing CLEAR, summary stats, and Download."""
     total_records = len(history_entries)
+    rm3_records = sum(1 for e in history_entries if e.get("retrieval_model") == "Modified RM3")
     txt_content = format_history_as_txt(history_entries) if history_entries else ""
 
     with st.container(border=True):
@@ -524,12 +555,14 @@ def render_left_panel(history_entries: list[dict]):
         st.markdown(
             f'<div class="history-meta-box">'
             f'<div><span class="history-meta-label">Total Searches:</span> {total_records}</div>'
-            f'</div>',
+            f'<div><span class="history-meta-label">Modified RM3 Runs:</span> {rm3_records}</div>'
+            f'<div><span class="history-meta-label">Baseline BM25 Runs:</span> {total_records - rm3_records}</div>'
+            f"</div>",
             unsafe_allow_html=True,
         )
 
         st.download_button(
-            label="Download",
+            label="Download (.txt)",
             data=txt_content.encode("utf-8"),
             file_name="searching_history.txt",
             mime="text/plain",
@@ -538,8 +571,16 @@ def render_left_panel(history_entries: list[dict]):
         )
 
 
+def build_suggested_words_html(suggested_words: list[str]) -> str:
+    if not suggested_words:
+        return '<span class="history-no-clicks">None</span>'
+    return "".join(
+        f'<span class="history-suggested-pill">{html.escape(str(word))}</span>'
+        for word in suggested_words
+    )
+
+
 def build_clicked_websites_html(clicked_websites: list[int]) -> str:
-    """Render clicked website ranks as inline badges: [1.] [3.] [6.] ..."""
     if not clicked_websites:
         return '<span class="history-no-clicks">None</span>'
     return "".join(
@@ -548,35 +589,66 @@ def build_clicked_websites_html(clicked_websites: list[int]) -> str:
     )
 
 
+def build_rm3_terms_html(rm3_terms: list[dict]) -> str:
+    if not rm3_terms:
+        return '<span class="history-no-clicks">N/A</span>'
+    return "".join(
+        f'<span class="history-rm3-pill">{html.escape(str(t["display"]))}:{float(t["weight"]):.3f}</span>'
+        for t in rm3_terms[:10]
+    )
+
+
 def build_history_cards_html(history_entries: list[dict]) -> str:
-    """Build compact HTML (no blank lines or indentation) for Search #1, #2, #3, ..."""
+    """Build compact HTML cards for Search #1, #2, #3, ... including RM3 metadata."""
     cards_html = []
     for record_num, entry in enumerate(history_entries, start=1):
         timestamp = html.escape(str(entry.get("timestamp") or "-"))
         query_words = html.escape(str(entry.get("query_words") or "-"))
+        suggested_html = build_suggested_words_html(entry.get("suggested_words") or [])
         filter_list = entry.get("filter_words") or []
+        filter_mode = html.escape(str(entry.get("filter_mode") or "RM3 Soft Boost"))
         filter_words = html.escape(", ".join(filter_list)) if filter_list else "None"
         date_range = html.escape(str(entry.get("date_range") or "All dates"))
         total_results = int(entry.get("total_results", 0))
-        clicked_websites = entry.get("clicked_websites") or []
-        clicks_html = build_clicked_websites_html(clicked_websites)
+        clicks_html = build_clicked_websites_html(entry.get("clicked_websites") or [])
+
+        model_name = str(entry.get("retrieval_model") or "Baseline BM25")
+        rm3_round = int(entry.get("rm3_round", 0))
+        badge_cls = "history-model-rm3" if model_name == "Modified RM3" else "history-model-bm25"
+        model_badge = f'<span class="{badge_cls}">{html.escape(model_name)} · Round {rm3_round}</span>'
+
+        weights = entry.get("active_weights") or {}
+        if weights:
+            weights_str = html.escape(
+                ", ".join(f"{k}={v:.2f}" for k, v in weights.items() if float(v) > 0)
+            )
+            rm3_row = (
+                f'<div class="history-full-row"><span class="history-field-label">RM3 Weights:</span> {weights_str}</div>'
+                f'<div class="history-full-row history-rm3-row">'
+                f'<span class="history-field-label">Top RM3 Terms:</span> {build_rm3_terms_html(entry.get("rm3_terms") or [])}'
+                f"</div>"
+            )
+        else:
+            rm3_row = ""
 
         cards_html.append(
             f'<div class="history-card">'
             f'<div class="history-card-top">'
-            f'<span class="history-card-index">Search #{record_num}</span>'
+            f'<span><span class="history-card-index">Search #{record_num}</span>{model_badge}</span>'
             f'<span class="history-card-time">{timestamp}</span>'
-            f'</div>'
+            f"</div>"
             f'<div class="history-card-grid">'
-            f'<div><span class="history-field-label">Query Words:</span> {query_words}</div>'
-            f'<div><span class="history-field-label">Filter Words:</span> {filter_words}</div>'
+            f'<div class="history-full-row"><span class="history-field-label">Query Words:</span> {query_words}</div>'
+            f'<div class="history-suggested-row"><span class="history-field-label">LLM Suggested Words:</span> {suggested_html}</div>'
+            f'<div><span class="history-field-label">Filter Words ({filter_mode}):</span> {filter_words}</div>'
             f'<div><span class="history-field-label">Date Range:</span> {date_range}</div>'
             f'<div><span class="history-field-label">Total Query Results:</span> {total_results}</div>'
-            f'<div class="history-clicks-row">'
+            f"{rm3_row}"
+            f'<div class="history-full-row history-clicks-row">'
             f'<span class="history-field-label">Website Clicks:</span> {clicks_html}'
-            f'</div>'
-            f'</div>'
-            f'</div>'
+            f"</div>"
+            f"</div>"
+            f"</div>"
         )
     return f'<div class="history-scroll-container">{"".join(cards_html)}</div>'
 
@@ -588,7 +660,7 @@ def render_history_list(history_entries: list[dict]):
             f'<div class="history-header-bar">'
             f'<span class="history-title">Searching History</span>'
             f'<span class="history-count-badge">{len(history_entries)} record(s)</span>'
-            f'</div>',
+            f"</div>",
             unsafe_allow_html=True,
         )
 
@@ -596,27 +668,23 @@ def render_history_list(history_entries: list[dict]):
             st.markdown(
                 '<div class="history-scroll-container">'
                 '<div class="history-placeholder">'
-                '<h3>No Searching History Yet</h3>'
-                '<p>Perform a search or apply filters on the <strong>Query Results</strong> page. '
-                'Every search (Search #1, Search #2, ...) and all query websites clicked ([1.] [3.] [6.] ...) '
-                'will be recorded here until you click <strong>CLEAR</strong>.</p>'
-                '</div>'
-                '</div>',
+                "<h3>No Searching History Yet</h3>"
+                "<p>Perform a search or apply Modified RM3 relevance feedback on <strong>Query Results</strong>. "
+                "Every round (Baseline BM25 and Modified RM3), expansion weights, and clicked websites "
+                "will be logged here until you click <strong>CLEAR</strong>.</p>"
+                "</div>"
+                "</div>",
                 unsafe_allow_html=True,
             )
             return
 
-        st.markdown(
-            build_history_cards_html(history_entries),
-            unsafe_allow_html=True,
-        )
+        st.markdown(build_history_cards_html(history_entries), unsafe_allow_html=True)
 
 
 def main():
     init_page_state()
     apply_custom_styles()
 
-    # Sync the latest clicked website numbers every time the user opens this page
     history_entries = sync_history_click_counts()
 
     render_top_navbar()

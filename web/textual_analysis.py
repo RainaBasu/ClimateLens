@@ -5,13 +5,19 @@ Layout:
 - Top Navbar: Back | Query Results | Textual Analysis | Searching History
 - Search Banner: ClimateAction title + Search Box over tree_background.jpg
 - Two-column workspace:
-    * Left Panel: ANALYZE trigger button + active query/filter state summary
-    * Main Area: Voyant Tools Cirrus Word Cloud generated from all "desc" fields
-      of the current query_results state (before or after applying the filter box)
+    * Left Panel: ANALYZE trigger button + active query/RM3/filter state summary
+    * Main Area:
+        1. Voyant Tools Cirrus Word Cloud generated from all "desc" fields
+        2. Independent LLM Summarization block using relevance-focused RM3 context
+           (up to 5 clicked/marked-relevant docs + top 10 ranked PRF docs)
+        3. Selectable Suggested Query Words chips/pills + SUBMIT button sending
+           selected ranked terms to Query Results' Modified RM3 loop
 
 Run via the main router:
     streamlit run web/app.py
 """
+from __future__ import annotations
+
 import base64
 import html
 import sys
@@ -22,15 +28,20 @@ import requests
 import streamlit as st
 import streamlit.components.v1 as components
 
-from history_tracker import record_search_history
-
-# Setup paths & import BM25 Search Module (used if user edits query directly on this page)
 WEB_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = WEB_DIR.parent
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
+if str(WEB_DIR) not in sys.path:
+    sys.path.insert(0, str(WEB_DIR))
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from history_tracker import (
+    collect_active_feedback_docs,
+    record_search_history,
+    sync_history_click_counts,
+)
+from llm import summarize_and_suggest_words
 from search_bm25_filter import get_top_words, search
 
 VOYANT_HOSTS = [
@@ -66,7 +77,7 @@ def get_image_base64(filepath: Path) -> str:
 
 
 def reset_analysis_state():
-    """Clear cached Voyant analysis output."""
+    """Clear cached Voyant and LLM summarization outputs."""
     st.session_state["analysis_triggered"] = False
     st.session_state["voyant_corpus_id"] = ""
     st.session_state["voyant_input_url"] = ""
@@ -76,15 +87,31 @@ def reset_analysis_state():
     st.session_state["analyzed_desc_count"] = 0
     st.session_state["analyzed_corpus_text"] = ""
 
+    st.session_state["llm_triggered"] = False
+    st.session_state["llm_summary"] = ""
+    st.session_state["llm_suggested_words"] = []
+    st.session_state["llm_selected_words"] = []
+    st.session_state["llm_error"] = ""
+    st.session_state["llm_submit_warning"] = ""
+    st.session_state["llm_analyzed_doc_count"] = 0
+    st.session_state["llm_analyzed_desc_count"] = 0
+    st.session_state["llm_clicked_used"] = 0
+    st.session_state["llm_prf_used"] = 0
+    st.session_state.pop("llm_suggested_pills", None)
+
 
 def init_page_state():
     """Ensure shared and page-specific session state keys exist."""
     defaults = {
         "base_query": "",
         "search_query": "",
+        "query_words_only": "",
+        "applied_suggested_words": [],
         "extra_words": [],
         "search_results": [],
+        "stage1_results": [],
         "top_words": [],
+        "pinned_filter_words": [],
         "applied_filter_words": [],
         "applied_date_from": None,
         "applied_date_to": None,
@@ -94,6 +121,13 @@ def init_page_state():
         "current_page": 1,
         "date_error": "",
         "search_error": "",
+        "retrieval_model": "Modified RM3",
+        "filter_word_mode": "RM3 Soft Boost",
+        "rm3_round": 0,
+        "rm3_info": None,
+        "rm3_excluded_stems": [],
+        "marked_relevant_docs": {},
+        "session_history_ids_for_query": [],
         "analysis_triggered": False,
         "voyant_corpus_id": "",
         "voyant_input_url": "",
@@ -102,6 +136,17 @@ def init_page_state():
         "analyzed_doc_count": 0,
         "analyzed_desc_count": 0,
         "analyzed_corpus_text": "",
+        "llm_triggered": False,
+        "llm_summary": "",
+        "llm_suggested_words": [],
+        "llm_selected_words": [],
+        "llm_error": "",
+        "llm_submit_warning": "",
+        "llm_analyzed_doc_count": 0,
+        "llm_analyzed_desc_count": 0,
+        "llm_clicked_used": 0,
+        "llm_prf_used": 0,
+        "suggested_query_words": [],
         "search_history": [],
         "active_history_id": None,
     }
@@ -110,16 +155,20 @@ def init_page_state():
             st.session_state[key] = value
 
     if "analysis_search_input" not in st.session_state:
-        st.session_state["analysis_search_input"] = st.session_state["search_query"]
+        st.session_state["analysis_search_input"] = st.session_state["base_query"]
 
 
 def clear_all_search_state():
     """Reset active query/results before returning to landing (preserves search_history)."""
     st.session_state["base_query"] = ""
     st.session_state["search_query"] = ""
+    st.session_state["query_words_only"] = ""
+    st.session_state["applied_suggested_words"] = []
     st.session_state["extra_words"] = []
     st.session_state["search_results"] = []
+    st.session_state["stage1_results"] = []
     st.session_state["top_words"] = []
+    st.session_state["pinned_filter_words"] = []
     st.session_state["applied_filter_words"] = []
     st.session_state["applied_date_from"] = None
     st.session_state["applied_date_to"] = None
@@ -130,31 +179,46 @@ def clear_all_search_state():
     st.session_state["date_error"] = ""
     st.session_state["search_error"] = ""
     st.session_state["active_history_id"] = None
+    st.session_state["rm3_round"] = 0
+    st.session_state["rm3_info"] = None
+    st.session_state["rm3_excluded_stems"] = []
+    st.session_state["marked_relevant_docs"] = {}
+    st.session_state["session_history_ids_for_query"] = []
+    st.session_state["suggested_query_words"] = []
+    st.session_state.pop("suggested_bar_pills", None)
     reset_analysis_state()
 
-    st.session_state.pop("landing_search_input", None)
-    st.session_state.pop("results_search_input", None)
-    st.session_state.pop("analysis_search_input", None)
-    st.session_state.pop("history_search_input", None)
+    for wkey in (
+        "landing_search_input",
+        "results_search_input",
+        "analysis_search_input",
+        "history_search_input",
+    ):
+        st.session_state.pop(wkey, None)
     for key in DATE_INPUT_KEYS:
         st.session_state.pop(key, None)
-    for idx in range(TOP_WORDS_COUNT):
-        st.session_state.pop(f"filter_word_cb_{idx}", None)
+    for key in list(st.session_state.keys()):
+        if key.startswith("filter_word_cb_") or key.startswith("rel_doc_cb_"):
+            st.session_state.pop(key, None)
 
 
 def sync_search_input(current_input: str):
-    """Sync search_query when the user edits the search box on this page."""
+    """Sync base_query when the user edits the search box on this page."""
     cleaned = " ".join(current_input.strip().split())
-    previous = " ".join(st.session_state.get("search_query", "").strip().split())
+    previous = " ".join(st.session_state.get("base_query", "").strip().split())
 
     if cleaned == previous:
         return
 
     st.session_state["search_query"] = cleaned
     st.session_state["base_query"] = cleaned
+    st.session_state["query_words_only"] = cleaned
+    st.session_state["applied_suggested_words"] = []
     st.session_state["extra_words"] = []
     st.session_state["search_results"] = []
+    st.session_state["stage1_results"] = []
     st.session_state["top_words"] = []
+    st.session_state["pinned_filter_words"] = []
     st.session_state["applied_filter_words"] = []
     st.session_state["applied_date_from"] = None
     st.session_state["applied_date_to"] = None
@@ -165,18 +229,26 @@ def sync_search_input(current_input: str):
     st.session_state["date_error"] = ""
     st.session_state["search_error"] = ""
     st.session_state["active_history_id"] = None
+    st.session_state["rm3_round"] = 0
+    st.session_state["rm3_info"] = None
+    st.session_state["rm3_excluded_stems"] = []
+    st.session_state["marked_relevant_docs"] = {}
+    st.session_state["session_history_ids_for_query"] = []
+    st.session_state["suggested_query_words"] = []
+    st.session_state.pop("suggested_bar_pills", None)
     reset_analysis_state()
 
     st.session_state.pop("results_search_input", None)
     st.session_state.pop("history_search_input", None)
     for key in DATE_INPUT_KEYS:
         st.session_state.pop(key, None)
-    for idx in range(TOP_WORDS_COUNT):
-        st.session_state.pop(f"filter_word_cb_{idx}", None)
+    for key in list(st.session_state.keys()):
+        if key.startswith("filter_word_cb_") or key.startswith("rel_doc_cb_"):
+            st.session_state.pop(key, None)
 
 
 def ensure_current_results_loaded() -> str:
-    """Execute BM25 search if the user edited the query directly on this page."""
+    """Execute Stage-1 BM25 search if the user edited the query directly on this page."""
     if not st.session_state.get("needs_initial_search"):
         return ""
 
@@ -184,6 +256,7 @@ def ensure_current_results_loaded() -> str:
     st.session_state["needs_initial_search"] = False
     if not base_query:
         st.session_state["search_results"] = []
+        st.session_state["stage1_results"] = []
         st.session_state["top_words"] = []
         return ""
 
@@ -199,22 +272,27 @@ def ensure_current_results_loaded() -> str:
         return err
 
     st.session_state["search_results"] = results
+    st.session_state["stage1_results"] = results
     st.session_state["top_words"] = get_top_words(base_query, results, n=TOP_WORDS_COUNT)
     st.session_state["last_executed_input"] = base_query
     st.session_state["applied_filter_words"] = []
+    st.session_state["pinned_filter_words"] = []
     st.session_state["applied_date_from"] = None
     st.session_state["applied_date_to"] = None
     st.session_state["applied_sort"] = "relevance"
     st.session_state["current_page"] = 1
     st.session_state["search_error"] = ""
 
-    record_search_history(
+    hid = record_search_history(
         base_query=base_query,
         filter_words=[],
         date_from=None,
         date_to=None,
         results=results,
+        retrieval_model="Baseline BM25",
+        rm3_round=0,
     )
+    st.session_state["session_history_ids_for_query"] = [hid]
     return ""
 
 
@@ -228,6 +306,34 @@ def extract_result_descriptions(results: list[dict]) -> list[str]:
             if cleaned:
                 descriptions.append(cleaned)
     return descriptions
+
+
+def collect_tokenized_corpus_text() -> tuple[str, int, int, str]:
+    """Build the shared 'desc' corpus text for Voyant Cirrus and fallback LLM use."""
+    search_err = ensure_current_results_loaded()
+    if search_err:
+        return "", 0, 0, search_err
+
+    results = st.session_state.get("search_results", [])
+    if not results:
+        return (
+            "",
+            0,
+            0,
+            "No query results available to analyze. Run a search on the Query Results page first.",
+        )
+
+    descriptions = extract_result_descriptions(results)
+    if not descriptions:
+        return (
+            "",
+            len(results),
+            0,
+            f"Found {len(results)} result(s), but none contain a non-empty 'desc' field.",
+        )
+
+    corpus_text = "\n\n".join(descriptions)
+    return corpus_text, len(results), len(descriptions), ""
 
 
 def _extract_corpus_id(payload: object) -> str:
@@ -331,32 +437,65 @@ def upload_corpus_to_voyant(corpus_text: str) -> tuple[str, str, str]:
 
 def prepare_txt_corpus_for_voyant() -> tuple[str, str, str]:
     """Collect all 'desc' fields from current query_results and upload to Voyant."""
-    search_err = ensure_current_results_loaded()
-    if search_err:
-        return "", DEFAULT_VOYANT_BASE_URL, search_err
+    corpus_text, doc_count, desc_count, err = collect_tokenized_corpus_text()
+    if err:
+        return "", DEFAULT_VOYANT_BASE_URL, err
 
-    results = st.session_state.get("search_results", [])
-    if not results:
-        return (
-            "",
-            DEFAULT_VOYANT_BASE_URL,
-            "No query results available to analyze. Run a search on the Query Results page first.",
-        )
-
-    descriptions = extract_result_descriptions(results)
-    if not descriptions:
-        return (
-            "",
-            DEFAULT_VOYANT_BASE_URL,
-            f"Found {len(results)} result(s), but none contain a non-empty 'desc' field.",
-        )
-
-    corpus_text = "\n\n".join(descriptions)
-    st.session_state["analyzed_doc_count"] = len(results)
-    st.session_state["analyzed_desc_count"] = len(descriptions)
+    st.session_state["analyzed_doc_count"] = doc_count
+    st.session_state["analyzed_desc_count"] = desc_count
     st.session_state["analyzed_corpus_text"] = corpus_text
 
     return upload_corpus_to_voyant(corpus_text)
+
+
+def run_llm_summarization():
+    """
+    Run relevance-focused LLM summarization and ranked query-word suggestion:
+    prioritizes up to 5 clicked/marked-relevant documents + top 10 ranked PRF docs.
+    """
+    corpus_text, doc_count, desc_count, err = collect_tokenized_corpus_text()
+    if err:
+        st.session_state["llm_error"] = err
+        st.session_state["llm_triggered"] = False
+        return
+
+    sync_history_click_counts()
+    feedback_docs = collect_active_feedback_docs(
+        history_ids=st.session_state.get("session_history_ids_for_query", []),
+        marked_relevant_docs=st.session_state.get("marked_relevant_docs", {}),
+    )
+    results = st.session_state.get("search_results", [])
+    base_query = st.session_state.get("base_query", "")
+
+    try:
+        result = summarize_and_suggest_words(
+            document_text=corpus_text,
+            base_query=base_query,
+            search_results=results,
+            clicked_docs=feedback_docs,
+            max_clicked=5,
+            max_prf=10,
+            max_words=12,
+        )
+    except Exception as exc:
+        st.session_state["llm_error"] = (
+            f"Could not run LLM summarization (ensure Ollama is running and "
+            f"'gemma3:4b-it-qat' is pulled): {exc}"
+        )
+        st.session_state["llm_triggered"] = False
+        return
+
+    st.session_state["llm_summary"] = str(result.get("summary") or "").strip()
+    st.session_state["llm_suggested_words"] = list(result.get("suggested_words") or [])
+    st.session_state["llm_selected_words"] = []
+    st.session_state["llm_error"] = ""
+    st.session_state["llm_submit_warning"] = ""
+    st.session_state["llm_analyzed_doc_count"] = doc_count
+    st.session_state["llm_analyzed_desc_count"] = desc_count
+    st.session_state["llm_clicked_used"] = int(result.get("clicked_used", 0))
+    st.session_state["llm_prf_used"] = int(result.get("prf_used", 0))
+    st.session_state["llm_triggered"] = True
+    st.session_state.pop("llm_suggested_pills", None)
 
 
 def build_voyant_cirrus_url(
@@ -374,28 +513,20 @@ def build_voyant_cirrus_url(
 
 
 def apply_custom_styles():
-    """Inject CSS matching query_results.py for navbar, banner, left panel, and Cirrus box."""
+    """Inject CSS matching query_results.py for navbar, banner, Cirrus, summary, and pills."""
     bg_base64 = get_image_base64(resolve_asset("tree_background.jpg"))
     arrow_base64 = get_image_base64(resolve_asset("arrow.png"))
 
     custom_css = f"""
     <style>
-        /* Page background & container spacing */
-        [data-testid="stAppViewContainer"] {{
-            background-color: #ffffff;
-        }}
-
-        [data-testid="stHeader"] {{
-            background: transparent;
-        }}
-
+        [data-testid="stAppViewContainer"] {{ background-color: #ffffff; }}
+        [data-testid="stHeader"] {{ background: transparent; }}
         .block-container {{
             padding-top: 1rem;
             padding-bottom: 2rem;
             max-width: 1200px;
         }}
 
-        /* Top navigation bar */
         .nav-divider {{
             text-align: center;
             font-size: 1.75rem;
@@ -416,11 +547,7 @@ def apply_custom_styles():
             transition: transform 0.12s ease;
         }}
 
-        .st-key-nav_back button:hover {{
-            transform: scale(1.06);
-            background-color: transparent !important;
-            border: none !important;
-        }}
+        .st-key-nav_back button:hover {{ transform: scale(1.06); }}
 
         .st-key-nav_results button,
         .st-key-nav_analysis button,
@@ -446,7 +573,6 @@ def apply_custom_styles():
             background-color: #f3f4f6 !important;
         }}
 
-        /* Tree-background search banner */
         div[data-testid="stVerticalBlock"]:has(#search-banner-anchor):not(:has(#nav-bar-anchor)) {{
             background: linear-gradient(rgba(0, 0, 0, 0.25), rgba(0, 0, 0, 0.25)),
                         url("data:image/jpeg;base64,{bg_base64}") no-repeat center center;
@@ -486,21 +612,26 @@ def apply_custom_styles():
             font-size: 1rem;
         }}
 
-        /* Left panel: ANALYZE button & query state summary */
-        .st-key-btn_run_analysis button {{
+        .st-key-btn_run_analysis button,
+        .st-key-btn_run_summarize button,
+        .st-key-btn_submit_suggested button {{
             background-color: #1b6e28 !important;
             color: #ffffff !important;
             border: none !important;
             border-radius: 8px;
-            font-size: 1.05rem;
             font-weight: 800;
-            letter-spacing: 0.8px;
-            height: 50px;
-            box-shadow: 0 3px 8px rgba(0, 0, 0, 0.18);
+            letter-spacing: 0.7px;
+            box-shadow: 0 3px 8px rgba(0, 0, 0, 0.16);
             transition: background-color 0.15s ease, transform 0.12s ease;
         }}
 
-        .st-key-btn_run_analysis button:hover {{
+        .st-key-btn_run_analysis button {{ font-size: 1.05rem; height: 50px; }}
+        .st-key-btn_run_summarize button,
+        .st-key-btn_submit_suggested button {{ font-size: 0.95rem; height: 40px; }}
+
+        .st-key-btn_run_analysis button:hover,
+        .st-key-btn_run_summarize button:hover,
+        .st-key-btn_submit_suggested button:hover {{
             background-color: #155820 !important;
             transform: translateY(-1px);
         }}
@@ -511,16 +642,12 @@ def apply_custom_styles():
             border-top: 1px solid #e5e7eb;
             font-size: 0.86rem;
             color: #374151;
-            line-height: 1.5;
+            line-height: 1.55;
             word-break: break-word;
         }}
 
-        .corpus-meta-label {{
-            font-weight: 700;
-            color: #111827;
-        }}
+        .corpus-meta-label {{ font-weight: 700; color: #111827; }}
 
-        /* Main Area: Voyant Cirrus Word Cloud container */
         .cirrus-header-bar {{
             display: flex;
             justify-content: space-between;
@@ -528,25 +655,12 @@ def apply_custom_styles():
             margin-bottom: 0.75rem;
         }}
 
-        .cirrus-title {{
-            font-size: 1.15rem;
-            font-weight: 700;
-            color: #1f2937;
-        }}
-
-        .cirrus-ext-link {{
-            font-size: 0.9rem;
-            font-weight: 600;
-            color: #1d4ed8 !important;
-            text-decoration: none;
-        }}
-
-        .cirrus-ext-link:hover {{
-            text-decoration: underline;
-        }}
+        .cirrus-title {{ font-size: 1.15rem; font-weight: 700; color: #1f2937; }}
+        .cirrus-ext-link {{ font-size: 0.9rem; font-weight: 600; color: #1d4ed8 !important; text-decoration: none; }}
+        .cirrus-ext-link:hover {{ text-decoration: underline; }}
 
         .cirrus-placeholder {{
-            min-height: 480px;
+            min-height: 420px;
             display: flex;
             flex-direction: column;
             align-items: center;
@@ -559,17 +673,59 @@ def apply_custom_styles():
             color: #4b5563;
         }}
 
-        .cirrus-placeholder h3 {{
-            color: #111827;
-            margin-bottom: 0.5rem;
-            font-size: 1.35rem;
+        .cirrus-placeholder h3 {{ color: #111827; margin-bottom: 0.5rem; font-size: 1.35rem; }}
+        .cirrus-placeholder p {{ max-width: 520px; margin: 0.35rem 0; font-size: 0.96rem; line-height: 1.5; }}
+
+        .section-title {{ font-size: 1.12rem; font-weight: 700; color: #1f2937; line-height: 40px; margin: 0; }}
+
+        .summary-content-box {{
+            background-color: #f9fafb;
+            border: 1px solid #e5e7eb;
+            border-radius: 8px;
+            padding: 1rem 1.15rem;
+            color: #1f2937;
+            font-size: 0.98rem;
+            line-height: 1.65;
+            margin-top: 0.35rem;
         }}
 
-        .cirrus-placeholder p {{
-            max-width: 520px;
-            margin: 0.35rem 0;
-            font-size: 0.96rem;
-            line-height: 1.5;
+        .summary-placeholder {{
+            background-color: #f9fafb;
+            border: 2px dashed #d1d5db;
+            border-radius: 8px;
+            padding: 1.35rem 1.25rem;
+            text-align: center;
+            color: #4b5563;
+            font-size: 0.95rem;
+            margin-top: 0.35rem;
+        }}
+
+        .suggested-hint {{ font-size: 0.88rem; color: #4b5563; margin-bottom: 0.5rem; }}
+
+        button[data-testid="stBaseButton-pills"],
+        button[kind="pills"] {{
+            border-radius: 999px !important;
+            border: 1px solid #cbd5e1 !important;
+            background-color: #f8fafc !important;
+            color: #1f2937 !important;
+            font-weight: 500 !important;
+            padding: 0.25rem 0.85rem !important;
+        }}
+
+        button[data-testid="stBaseButton-pills"]:hover,
+        button[kind="pills"]:hover {{
+            border-color: #1b6e28 !important;
+            color: #1b6e28 !important;
+        }}
+
+        button[data-testid="stBaseButton-pillsActive"],
+        button[kind="pillsActive"] {{
+            border-radius: 999px !important;
+            border: 1px solid #1b6e28 !important;
+            background-color: #1b6e28 !important;
+            color: #ffffff !important;
+            font-weight: 600 !important;
+            padding: 0.25rem 0.85rem !important;
         }}
     </style>
     """
@@ -594,7 +750,7 @@ def render_top_navbar():
 
     with col_res:
         if st.button("Query Results", key="nav_results", use_container_width=True):
-            st.session_state["results_search_input"] = st.session_state.get("search_query", "")
+            st.session_state["results_search_input"] = st.session_state.get("base_query", "")
             st.switch_page("query_results.py")
 
     with div2:
@@ -631,9 +787,14 @@ def render_search_banner() -> str:
 
 
 def render_left_panel():
-    """Render the left control panel containing the ANALYZE button and query state summary."""
+    """Render the left control panel containing ANALYZE and active query/RM3 state summary."""
     results = st.session_state.get("search_results", [])
     descriptions = extract_result_descriptions(results)
+    sync_history_click_counts()
+    feedback_docs = collect_active_feedback_docs(
+        history_ids=st.session_state.get("session_history_ids_for_query", []),
+        marked_relevant_docs=st.session_state.get("marked_relevant_docs", {}),
+    )
 
     with st.container(border=True):
         if st.button("ANALYZE", key="btn_run_analysis", use_container_width=True):
@@ -646,39 +807,36 @@ def render_left_panel():
             st.session_state["analysis_triggered"] = bool(corpus_id)
             st.rerun()
 
-        query_display = st.session_state.get("search_query", "").strip()
-        combined_filters = list(
-            dict.fromkeys(
-                st.session_state.get("extra_words", [])
-                + st.session_state.get("applied_filter_words", [])
-            )
-        )
+        query_display = st.session_state.get("base_query", "").strip()
+        rm3_info = st.session_state.get("rm3_info")
+        rm3_round = int(st.session_state.get("rm3_round", 0))
+        model_label = f"Modified RM3 (Round {rm3_round})" if rm3_info else "Baseline BM25 (Round 0)"
+        applied_filters = list(st.session_state.get("applied_filter_words", []))
+        applied_llm = list(st.session_state.get("applied_suggested_words", []))
         date_from = st.session_state.get("applied_date_from")
         date_to = st.session_state.get("applied_date_to")
 
-        lines = []
-        if query_display:
+        lines = [
+            f'<div><span class="corpus-meta-label">Query:</span> {html.escape(query_display) if query_display else "(none)"}</div>',
+            f'<div><span class="corpus-meta-label">Model:</span> {html.escape(model_label)}</div>',
+            f'<div><span class="corpus-meta-label">Clicked / Relevant:</span> {len(feedback_docs)} doc(s)</div>',
+        ]
+        if applied_llm:
             lines.append(
-                f'<div><span class="corpus-meta-label">Query:</span> {html.escape(query_display)}</div>'
+                f'<div><span class="corpus-meta-label">Active LLM terms:</span> {html.escape(", ".join(applied_llm))}</div>'
             )
-        else:
-            lines.append('<div><span class="corpus-meta-label">Query:</span> (none)</div>')
-
-        if combined_filters:
+        if applied_filters:
             lines.append(
-                f'<div><span class="corpus-meta-label">Filter words:</span> '
-                f'{html.escape(", ".join(combined_filters))}</div>'
+                f'<div><span class="corpus-meta-label">Filter words:</span> {html.escape(", ".join(applied_filters))}</div>'
             )
-
         if date_from or date_to:
-            date_range = f"{date_from or '...'} to {date_to or '...'}"
             lines.append(
-                f'<div><span class="corpus-meta-label">Date range:</span> {html.escape(date_range)}</div>'
+                f'<div><span class="corpus-meta-label">Date range:</span> {html.escape(date_from or "...")} to {html.escape(date_to or "...")}</div>'
             )
 
         if st.session_state.get("needs_initial_search"):
             lines.append(
-                '<div><span class="corpus-meta-label">Status:</span> Click ANALYZE to fetch &amp; import</div>'
+                '<div><span class="corpus-meta-label">Status:</span> Click ANALYZE or SUMMARIZE to fetch results</div>'
             )
         else:
             lines.append(
@@ -736,7 +894,7 @@ def render_cirrus_wordcloud():
                 f"Showing Voyant Cirrus word cloud for {desc_count} description(s) "
                 f"imported from {doc_count} current query result(s)."
             )
-            components.iframe(cirrus_url, height=540, scrolling=True)
+            components.iframe(cirrus_url, height=520, scrolling=True)
         else:
             results = st.session_state.get("search_results", [])
             desc_count = len(extract_result_descriptions(results))
@@ -745,7 +903,7 @@ def render_cirrus_wordcloud():
                     f"Ready to import <strong>{desc_count}</strong> description(s) from "
                     f"<strong>{len(results)}</strong> current query result(s)."
                 )
-            elif st.session_state.get("search_query", "").strip():
+            elif st.session_state.get("base_query", "").strip():
                 status_line = (
                     "Click <strong>ANALYZE</strong> to run the query and import all result descriptions."
                 )
@@ -770,6 +928,131 @@ def render_cirrus_wordcloud():
             )
 
 
+def render_selectable_word_chips(suggested_words: list[str]) -> list[str]:
+    """Render ranked LLM suggested query words as selectable/unselectable pill chips."""
+    if hasattr(st, "pills"):
+        selected = st.pills(
+            label="Suggested Query Words",
+            options=suggested_words,
+            selection_mode="multi",
+            label_visibility="collapsed",
+            key="llm_suggested_pills",
+        )
+        selected_list = list(selected) if selected else []
+        st.session_state["llm_selected_words"] = selected_list
+        return selected_list
+
+    selected_set = set(st.session_state.get("llm_selected_words", []))
+    per_row = 5
+    for row_start in range(0, len(suggested_words), per_row):
+        row_words = suggested_words[row_start : row_start + per_row]
+        cols = st.columns(len(row_words))
+        for offset, word in enumerate(row_words):
+            is_selected = word in selected_set
+            label = f"✓ {word}" if is_selected else word
+            with cols[offset]:
+                if st.button(
+                    label,
+                    key=f"llm_chip_{row_start + offset}",
+                    use_container_width=True,
+                ):
+                    if is_selected:
+                        selected_set.remove(word)
+                    else:
+                        selected_set.add(word)
+                    st.session_state["llm_selected_words"] = [
+                        w for w in suggested_words if w in selected_set
+                    ]
+                    st.rerun()
+
+    return [w for w in suggested_words if w in selected_set]
+
+
+def render_summarization_and_suggestions():
+    """Render relevance-focused LLM Summarization and ranked Suggested Query Words."""
+    with st.container(border=True):
+        col_title, col_btn = st.columns([3.6, 1.4])
+        with col_title:
+            st.markdown('<div class="section-title">Text Summarization & RM3 Query Expansion (LLM)</div>', unsafe_allow_html=True)
+        with col_btn:
+            if st.button("SUMMARIZE", key="btn_run_summarize", use_container_width=True):
+                with st.spinner("Prioritizing clicked & top-ranked results and generating ranked expansion words..."):
+                    run_llm_summarization()
+                st.rerun()
+
+        if st.session_state.get("llm_error"):
+            st.error(st.session_state["llm_error"])
+
+        if st.session_state.get("llm_triggered") and st.session_state.get("llm_summary"):
+            doc_count = st.session_state.get("llm_analyzed_doc_count", 0)
+            clicked_used = st.session_state.get("llm_clicked_used", 0)
+            prf_used = st.session_state.get("llm_prf_used", 0)
+            st.caption(
+                f"Relevance-focused context: {clicked_used} clicked/relevant doc(s) + "
+                f"{prf_used} top-ranked PRF doc(s) (from {doc_count} current results)."
+            )
+            safe_summary = html.escape(st.session_state["llm_summary"])
+            st.markdown(
+                f'<div class="summary-content-box">{safe_summary}</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                """
+                <div class="summary-placeholder">
+                    Click <strong>SUMMARIZE</strong> to generate a concise summary and ranked query expansion
+                    terms prioritizing up to <strong>5 clicked/relevant</strong> documents plus the
+                    <strong>top 10 ranked</strong> results (works independently of the Word Cloud).
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+    suggested_words = st.session_state.get("llm_suggested_words", [])
+    if st.session_state.get("llm_triggered") and suggested_words:
+        with st.container(border=True):
+            st.markdown(
+                '<div class="section-title">Suggested Query Words (Ordered Most &rarr; Least Relevant)</div>',
+                unsafe_allow_html=True,
+            )
+            st.markdown(
+                '<div class="suggested-hint">'
+                "Select chips below to feed into Modified RM3's rank-decayed LLM distribution "
+                "<code>P(w | θ_L)</code>, then click <strong>SUBMIT</strong>."
+                "</div>",
+                unsafe_allow_html=True,
+            )
+
+            selected_words = render_selectable_word_chips(suggested_words)
+
+            if st.session_state.get("llm_submit_warning"):
+                st.warning(st.session_state["llm_submit_warning"])
+
+            col_info, col_submit = st.columns([3.6, 1.4])
+            with col_info:
+                if selected_words:
+                    st.caption(f"Selected ({len(selected_words)}): {', '.join(selected_words)}")
+                else:
+                    st.caption("No suggested words selected yet.")
+            with col_submit:
+                if st.button("SUBMIT", key="btn_submit_suggested", use_container_width=True):
+                    if not selected_words:
+                        st.session_state["llm_submit_warning"] = (
+                            "Please select at least one suggested query word before submitting."
+                        )
+                        st.rerun()
+
+                    # Preserve LLM relevance ordering when sending to Query Results
+                    ordered_selected = [w for w in suggested_words if w in selected_words]
+                    st.session_state["llm_submit_warning"] = ""
+                    st.session_state["suggested_query_words"] = ordered_selected
+                    st.session_state["suggested_bar_pills"] = list(ordered_selected)
+                    st.session_state["results_search_input"] = st.session_state.get(
+                        "base_query", ""
+                    )
+                    st.switch_page("query_results.py")
+
+
 def main():
     init_page_state()
     apply_custom_styles()
@@ -785,6 +1068,7 @@ def main():
 
     with col_main:
         render_cirrus_wordcloud()
+        render_summarization_and_suggestions()
 
 
 main()
