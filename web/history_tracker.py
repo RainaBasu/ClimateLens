@@ -4,8 +4,11 @@ Shared searching history and result click-tracking utilities for ClimateAction.
 Uses a lightweight local HTTP redirector (cached once per Streamlit server process)
 bound to 0.0.0.0 (with dynamic host resolution from the active browser request) so
 clicking any external result link in query_results.py records the clicked website
-number(s) for that search record across local and LAN laptops without reloading Streamlit.
+rank, doc_id, and timestamp for Modified RM3 implicit feedback and Searching History
+without reloading Streamlit.
 """
+from __future__ import annotations
+
 import datetime
 import os
 import threading
@@ -42,13 +45,15 @@ def _resolve_request_hostname() -> str:
 
 
 class ClickTracker:
-    """Thread-safe store for history IDs, result URLs, and clicked website numbers."""
+    """Thread-safe store for history IDs, result docs/URLs, and clicked website events."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._next_id = 1
         self._clicked_ranks: dict[int, list[int]] = {}
+        self._click_events: dict[int, list[dict]] = {}
         self._url_map: dict[tuple[int, int], str] = {}
+        self._doc_map: dict[tuple[int, int], dict] = {}
         self._server: ThreadingHTTPServer | None = None
         self._port: int | None = None
         self._start_redirect_server()
@@ -125,12 +130,26 @@ class ClickTracker:
             return hid
 
     def register_results(self, history_id: int, results: list[dict]):
+        """Register result URLs and document references for click-to-doc resolution."""
         with self._lock:
             self._clicked_ranks[history_id] = []
+            self._click_events[history_id] = []
             for idx, item in enumerate(results, start=1):
                 raw_url = str(item.get("url") or "").strip()
                 if raw_url.startswith(("http://", "https://")):
                     self._url_map[(history_id, idx)] = raw_url
+                self._doc_map[(history_id, idx)] = {
+                    "doc_id": item.get("doc_id") or raw_url or f"{history_id}:{idx}",
+                    "rank": idx,
+                    "score": item.get("score"),
+                    "title": item.get("title", ""),
+                    "desc": item.get("desc"),
+                    "processed_text": item.get("processed_text"),
+                    "topic": item.get("topic", ""),
+                    "source": item.get("source", ""),
+                    "date": item.get("date", ""),
+                    "url": raw_url,
+                }
 
     def get_registered_url(self, history_id: int, result_idx: int) -> str | None:
         with self._lock:
@@ -157,14 +176,56 @@ class ClickTracker:
         return f"http://{hostname}:{self._port}/click?hid={history_id}&rank={result_idx}"
 
     def record_click(self, history_id: int, result_idx: int):
-        """Record the clicked website rank/number for the given search history record."""
+        """Record the clicked website rank, resolved doc_id, and timestamp."""
         with self._lock:
             self._clicked_ranks.setdefault(history_id, []).append(result_idx)
+            doc_meta = self._doc_map.get((history_id, result_idx), {})
+            self._click_events.setdefault(history_id, []).append({
+                "rank": result_idx,
+                "doc_id": doc_meta.get("doc_id"),
+                "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+            })
 
     def get_clicked_websites(self, history_id: int) -> list[int]:
         """Return all clicked website numbers for the given search history record."""
         with self._lock:
             return list(self._clicked_ranks.get(history_id, []))
+
+    def get_clicked_doc_ids(self, history_id: int) -> list[str]:
+        """Return deduplicated clicked doc_ids in click order for a search history record."""
+        with self._lock:
+            seen: set[str] = set()
+            ordered: list[str] = []
+            for ev in self._click_events.get(history_id, []):
+                doc_id = ev.get("doc_id")
+                if doc_id and str(doc_id) not in seen:
+                    seen.add(str(doc_id))
+                    ordered.append(str(doc_id))
+            return ordered
+
+    def get_clicked_docs(self, history_id: int) -> list[dict]:
+        """Return deduplicated clicked document dicts (with click_count and best rank)."""
+        return self.get_clicked_docs_for_ids([history_id])
+
+    def get_clicked_docs_for_ids(self, history_ids: list[int]) -> list[dict]:
+        """Aggregate clicked documents across one or more history IDs for Modified RM3."""
+        with self._lock:
+            aggregated: dict[str, dict] = {}
+            for hid in history_ids or []:
+                for rank in self._clicked_ranks.get(hid, []):
+                    doc = self._doc_map.get((hid, rank))
+                    if not doc:
+                        continue
+                    key = str(doc.get("doc_id") or doc.get("url") or f"{hid}:{rank}")
+                    if key not in aggregated:
+                        entry = dict(doc)
+                        entry["click_count"] = 1
+                        entry["rank"] = int(rank)
+                        aggregated[key] = entry
+                    else:
+                        aggregated[key]["click_count"] += 1
+                        aggregated[key]["rank"] = min(aggregated[key]["rank"], int(rank))
+            return list(aggregated.values())
 
     def get_click_count(self, history_id: int) -> int:
         with self._lock:
@@ -175,15 +236,54 @@ class ClickTracker:
         with self._lock:
             for hid in id_set:
                 self._clicked_ranks.pop(hid, None)
-            stale_keys = [k for k in self._url_map if k[0] in id_set]
-            for key in stale_keys:
+                self._click_events.pop(hid, None)
+            stale_url_keys = [k for k in self._url_map if k[0] in id_set]
+            for key in stale_url_keys:
                 self._url_map.pop(key, None)
+            stale_doc_keys = [k for k in self._doc_map if k[0] in id_set]
+            for key in stale_doc_keys:
+                self._doc_map.pop(key, None)
 
 
 @st.cache_resource
 def get_click_tracker() -> ClickTracker:
     """Return the process-wide ClickTracker singleton."""
     return ClickTracker()
+
+
+def collect_active_feedback_docs(
+    history_ids: list[int] | None = None,
+    marked_relevant_docs: dict[str, dict] | None = None,
+) -> list[dict]:
+    """
+    Combine implicit clickthrough docs from ClickTracker across the active query's
+    rounds with explicitly marked relevant docs, deduplicated by doc_id.
+    """
+    tracker = get_click_tracker()
+    clicked_list = tracker.get_clicked_docs_for_ids(history_ids or [])
+
+    merged: dict[str, dict] = {}
+    for doc in clicked_list:
+        key = str(doc.get("doc_id") or doc.get("url") or "")
+        if key:
+            merged[key] = dict(doc)
+
+    for doc_id, doc in (marked_relevant_docs or {}).items():
+        key = str(doc_id or doc.get("doc_id") or doc.get("url") or "")
+        if not key:
+            continue
+        if key in merged:
+            merged[key]["click_count"] = max(1, int(merged[key].get("click_count", 1))) + 1
+            merged[key]["marked_relevant"] = True
+        else:
+            entry = dict(doc)
+            entry["doc_id"] = key
+            entry["click_count"] = max(1, int(entry.get("click_count", 1)))
+            entry["rank"] = max(1, int(entry.get("rank", 1)))
+            entry["marked_relevant"] = True
+            merged[key] = entry
+
+    return list(merged.values())
 
 
 def format_date_range(date_from: str | None, date_to: str | None) -> str:
@@ -206,8 +306,14 @@ def record_search_history(
     date_from: str | None,
     date_to: str | None,
     results: list[dict],
+    suggested_words: list[str] | None = None,
+    retrieval_model: str = "Baseline BM25",
+    rm3_round: int = 0,
+    rm3_info: dict | None = None,
+    filter_mode: str = "RM3 Soft Boost",
+    feedback_doc_ids: list[str] | None = None,
 ) -> int:
-    """Append a new search record to session state and register its result links."""
+    """Append a new search record (with optional RM3 metadata) and register result links."""
     if "search_history" not in st.session_state:
         st.session_state["search_history"] = []
 
@@ -215,16 +321,36 @@ def record_search_history(
     history_id = tracker.next_history_id()
     tracker.register_results(history_id, results)
 
+    compact_rm3_terms = []
+    active_weights = {}
+    if isinstance(rm3_info, dict):
+        active_weights = dict(rm3_info.get("active_weights") or {})
+        for item in (rm3_info.get("terms_detail") or [])[:15]:
+            compact_rm3_terms.append({
+                "display": item.get("display", item.get("stem", "")),
+                "stem": item.get("stem", ""),
+                "weight": float(item.get("weight", 0.0)),
+                "sources": list(item.get("sources") or []),
+            })
+
     entry = {
         "id": history_id,
         "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "query_words": base_query.strip(),
+        "suggested_words": list(suggested_words or []),
         "filter_words": list(filter_words),
+        "filter_mode": filter_mode,
         "date_from": date_from,
         "date_to": date_to,
         "date_range": format_date_range(date_from, date_to),
         "total_results": len(results),
+        "retrieval_model": retrieval_model,
+        "rm3_round": int(rm3_round),
+        "active_weights": active_weights,
+        "rm3_terms": compact_rm3_terms,
+        "feedback_doc_ids": list(feedback_doc_ids or []),
         "clicked_websites": [],
+        "clicked_doc_ids": [],
         "click_count": 0,
     }
     st.session_state["search_history"].append(entry)
@@ -233,17 +359,26 @@ def record_search_history(
 
 
 def sync_history_click_counts() -> list[dict]:
-    """Refresh clicked website lists on all recorded histories from ClickTracker."""
+    """Refresh clicked website ranks and doc_ids on all recorded histories from ClickTracker."""
     history = st.session_state.get("search_history", [])
     tracker = get_click_tracker()
     for entry in history:
+        entry.setdefault("suggested_words", [])
+        entry.setdefault("retrieval_model", "Baseline BM25")
+        entry.setdefault("rm3_round", 0)
+        entry.setdefault("active_weights", {})
+        entry.setdefault("rm3_terms", [])
+        entry.setdefault("filter_mode", "RM3 Soft Boost")
+        entry.setdefault("feedback_doc_ids", [])
         hid = entry.get("id")
         if hid is not None:
             clicked = tracker.get_clicked_websites(hid)
             entry["clicked_websites"] = clicked
+            entry["clicked_doc_ids"] = tracker.get_clicked_doc_ids(hid)
             entry["click_count"] = len(clicked)
-        elif "clicked_websites" not in entry:
-            entry["clicked_websites"] = []
+        else:
+            entry.setdefault("clicked_websites", [])
+            entry.setdefault("clicked_doc_ids", [])
     return history
 
 
@@ -260,32 +395,58 @@ def clear_search_history():
         get_click_tracker().clear_history_ids(history_ids)
     st.session_state["search_history"] = []
     st.session_state["active_history_id"] = None
+    st.session_state["session_history_ids_for_query"] = []
 
 
 def format_history_as_txt(history_entries: list[dict]) -> str:
-    """Format all searching history records and clicked websites as a plain-text (.txt) report."""
+    """Format all searching history records, RM3 metadata, and clicks as a plain-text (.txt) report."""
     exported_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     lines = [
-        "ClimateAction - Searching History",
+        "ClimateAction - Searching History (Modified RM3 + BM25)",
         f"Exported                : {exported_at}",
         f"Total Recorded Searches : {len(history_entries)}",
-        "=" * 64,
+        "=" * 68,
         "",
     ]
 
     for idx, entry in enumerate(history_entries, start=1):
+        suggested_str = ", ".join(entry.get("suggested_words", [])) or "None"
         filter_str = ", ".join(entry.get("filter_words", [])) or "None"
+        filter_mode = entry.get("filter_mode") or "RM3 Soft Boost"
         clicked_str = format_clicked_websites(entry.get("clicked_websites", []))
+        clicked_ids_str = ", ".join(entry.get("clicked_doc_ids", [])) or "None"
+        model_label = entry.get("retrieval_model") or "Baseline BM25"
+        rm3_round = int(entry.get("rm3_round", 0))
+
+        weights = entry.get("active_weights") or {}
+        if weights:
+            weights_str = ", ".join(f"{k}={v:.2f}" for k, v in weights.items() if v > 0)
+        else:
+            weights_str = "N/A (Baseline BM25)"
+
+        rm3_terms = entry.get("rm3_terms") or []
+        if rm3_terms:
+            terms_str = ", ".join(
+                f"{t['display']}({t['weight']:.3f})" for t in rm3_terms[:12]
+            )
+        else:
+            terms_str = "None"
+
         lines.extend(
             [
                 f"Search #{idx}",
                 f"Date & Time             : {entry.get('timestamp', '-')}",
-                f"Query Words             : {entry.get('query_words', '-')}",
-                f"Filter Words            : {filter_str}",
+                f"Retrieval Model         : {model_label} (Round {rm3_round})",
+                f"Query Words             : {entry.get('query_words') or '-'}",
+                f"Suggested Words (LLM)   : {suggested_str}",
+                f"Filter Words ({filter_mode}) : {filter_str}",
                 f"Date Range              : {entry.get('date_range', 'All dates')}",
                 f"Total Query Results     : {entry.get('total_results', 0)}",
+                f"RM3 Active Weights      : {weights_str}",
+                f"RM3 Expansion Terms     : {terms_str}",
                 f"Website Clicks          : {clicked_str}",
-                "-" * 64,
+                f"Clicked Doc IDs         : {clicked_ids_str}",
+                "-" * 68,
             ]
         )
 
